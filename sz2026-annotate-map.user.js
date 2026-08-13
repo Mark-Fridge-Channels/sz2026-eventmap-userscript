@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         SUPERZOO 2026 EventMap 标注 + 展台路径规划
 // @namespace    local.sz2026.eventmap
-// @version      2.0.0
-// @description  批量标注 My Exhibitors；搜索展台并在地图上规划两点步行路径
+// @version      2.1.0
+// @description  批量标注 My Exhibitors；搜索定位展台，在地图上设起/终点并规划路径
 // @author       markbai
 // @match        https://s23.a2zinc.net/clients/WPA/SZ2026/Public/EventMap.aspx*
 // @match        https://*.a2zinc.net/clients/WPA/SZ2026/Public/EventMap.aspx*
@@ -15,9 +15,9 @@
  * 功能
  * ----
  * 1) 自动批量同步 My Exhibitors（Tracker API，勿只改 cookie）
- * 2) 页面悬浮搜索框：搜展位号 / 公司名
- * 3) 第一次选中 = 起点；再次选中 = 终点并画路径（通道绕行 A*）
- * 4) 也可点「设为起点 / 设为终点」手动指定
+ * 2) 搜索框只负责定位展台（选完会清空输入框）
+ * 3) 在地图展台旁弹层点「设为起点 / 设为终点」
+ * 4) 起终点都齐后自动 A* 画通道路径
  *
  * 控制台：
  *   SZ2026Annotate.run()
@@ -60,6 +60,10 @@
   let routeLayer = null;
   let fromMarker = null;
   let toMarker = null;
+  let actionPopup = null;
+  let focusedBooth = null; // 当前搜索定位到的展台
+  let lastSearchedBooth = null;
+  let prevSearchedBooth = null; // 上一次搜索，用作「我在哪」默认值
   let fromBooth = null;
   let toBooth = null;
   let catalog = []; // {boothId, name, label, search}
@@ -531,7 +535,7 @@
     return { dist, turns: turns.length, hint: turns.slice(0, 6).join(' → ') || '大致直行/沿通道' };
   }
 
-  function clearRoute() {
+  function clearRouteGraphics() {
     if (routeLayer && win.mapGlobal) {
       try { win.mapGlobal.removeLayer(routeLayer); } catch (_) {}
     }
@@ -542,6 +546,79 @@
       try { win.mapGlobal.removeLayer(toMarker); } catch (_) {}
     }
     routeLayer = fromMarker = toMarker = null;
+  }
+
+  function clearRouteAll() {
+    clearRouteGraphics();
+    fromBooth = null;
+    toBooth = null;
+    focusedBooth = null;
+    closeActionPopup();
+    hideHereDialog();
+    updatePanelStatus();
+  }
+
+  function closeActionPopup() {
+    try {
+      if (actionPopup && win.mapGlobal) win.mapGlobal.closePopup(actionPopup);
+    } catch (_) {}
+    actionPopup = null;
+    hideBoothActionBar();
+    try {
+      if (win.__szFocusMarker && win.mapGlobal) {
+        win.mapGlobal.removeLayer(win.__szFocusMarker);
+      }
+    } catch (_) {}
+    win.__szFocusMarker = null;
+  }
+
+  function hideBoothActionBar() {
+    const bar = document.getElementById('sz2026-booth-action-bar');
+    if (bar) bar.style.display = 'none';
+  }
+
+  function showBoothActionBar(picked) {
+    injectStyles();
+    let bar = document.getElementById('sz2026-booth-action-bar');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'sz2026-booth-action-bar';
+      bar.innerHTML = `
+        <div class="info">
+          <div class="ttl" id="sz2026-bar-ttl"></div>
+          <div class="sub" id="sz2026-bar-sub"></div>
+        </div>
+        <div class="btns">
+          <button type="button" id="sz2026-bar-from">设为起点</button>
+          <button type="button" id="sz2026-bar-to">设为终点</button>
+          <button type="button" id="sz2026-bar-search" class="ghost">再搜索</button>
+        </div>
+      `;
+      document.documentElement.appendChild(bar);
+      bar.querySelector('#sz2026-bar-from').addEventListener('click', (e) => {
+        e.preventDefault();
+        if (bar._picked) setAsStart(bar._picked);
+      });
+      bar.querySelector('#sz2026-bar-to').addEventListener('click', (e) => {
+        e.preventDefault();
+        if (bar._picked) beginSetAsEnd(bar._picked);
+      });
+      bar.querySelector('#sz2026-bar-search').addEventListener('click', (e) => {
+        e.preventDefault();
+        hideBoothActionBar();
+        const panel = document.getElementById('sz2026-route-panel');
+        const fab = document.getElementById('sz2026-route-fab');
+        if (panel) panel.style.display = 'block';
+        if (fab) fab.style.display = 'none';
+        const q = document.getElementById('sz2026-route-q');
+        if (q) q.focus();
+      });
+    }
+    bar._picked = picked;
+    bar.querySelector('#sz2026-bar-ttl').textContent = picked.name || '展台';
+    bar.querySelector('#sz2026-bar-sub').textContent =
+      `#${picked.label || picked.boothId} · 请选择设为起点或终点`;
+    bar.style.display = 'flex';
   }
 
   function makeDivIcon(letter, color) {
@@ -558,11 +635,10 @@
   }
 
   function drawRoute(fromGeo, toGeo, path) {
-    clearRoute();
+    clearRouteGraphics();
     const L = win.L;
     const map = win.mapGlobal;
     const simplified = simplifyPath(path, 0.7);
-    // 路径两端接到展位中心
     const full = [[fromGeo.lat, fromGeo.lng], ...simplified, [toGeo.lat, toGeo.lng]];
     routeLayer = L.polyline(full, {
       color: '#e11d48',
@@ -586,7 +662,6 @@
         win.eventMap.highlightSearchResult([geo.boothId]);
       }
       win.mapGlobal.setView([geo.lat, geo.lng], Math.max(win.mapGlobal.getZoom(), 2));
-      if (geo.poly && geo.poly.openPopup) geo.poly.openPopup();
     } catch (_) {}
   }
 
@@ -606,19 +681,36 @@
 
   function describeBooth(b) {
     if (!b) return '未选择';
-    const geo = typeof b === 'object' && b.lat != null ? b : getBoothGeometry(b.boothId || b);
     const meta = catalog.find((x) => x.boothId === Number(b.boothId || b)) || {};
-    const name = (geo && geo.name) || meta.name || '';
-    const label = (geo && geo.label) || meta.label || '';
+    const name = b.name || meta.name || '';
+    const label = b.label || meta.label || '';
     return `${name || '展台'}${label ? ' · #' + label : ''}`.trim();
+  }
+
+  function resolvePicked(itemOrId) {
+    const boothId = typeof itemOrId === 'object' ? Number(itemOrId.boothId) : Number(itemOrId);
+    const geo = getBoothGeometry(boothId);
+    if (!geo) return null;
+    const meta = catalog.find((x) => x.boothId === boothId) || {};
+    return {
+      boothId,
+      name: meta.name || geo.name || '',
+      label: meta.label || geo.label || String(boothId),
+      search: meta.search || '',
+      lat: geo.lat,
+      lng: geo.lng,
+      poly: geo.poly
+    };
   }
 
   function updatePanelStatus(extra) {
     const el = document.getElementById('sz2026-route-status');
     if (!el) return;
-    const fromText = fromBooth ? describeBooth(fromBooth) : '（先搜索并选择起点）';
-    const toText = toBooth ? describeBooth(toBooth) : '（再搜索并选择终点）';
+    const fromText = fromBooth ? describeBooth(fromBooth) : '（未设置）';
+    const toText = toBooth ? describeBooth(toBooth) : '（未设置）';
+    const focusText = focusedBooth ? describeBooth(focusedBooth) : '（先搜索并点选结果）';
     el.innerHTML = `
+      <div><b>当前定位</b>：${escapeHtml(focusText)}</div>
       <div><b>起点</b>：${escapeHtml(fromText)}</div>
       <div><b>终点</b>：${escapeHtml(toText)}</div>
       ${extra ? `<div style="margin-top:6px;color:#9f1239">${escapeHtml(extra)}</div>` : ''}
@@ -633,47 +725,260 @@
       .replace(/"/g, '&quot;');
   }
 
-  function selectBooth(item, mode) {
-    // mode: 'auto' | 'from' | 'to'
-    const geo = getBoothGeometry(item.boothId);
-    if (!geo) {
+  let searchDebounceT = null;
+
+  function clearSearchBox() {
+    if (searchDebounceT) {
+      clearTimeout(searchDebounceT);
+      searchDebounceT = null;
+    }
+    const q = document.getElementById('sz2026-route-q');
+    const results = document.getElementById('sz2026-route-results');
+    if (q) {
+      q.value = '';
+      try { q.blur(); } catch (_) {}
+    }
+    if (results) {
+      results.classList.remove('is-open');
+      results.style.display = 'none';
+      results.innerHTML = '';
+    }
+  }
+
+  /** 选完展台后收起搜索面板，避免挡住地图 */
+  function collapseSearchPanel() {
+    clearSearchBox();
+    const panel = document.getElementById('sz2026-route-panel');
+    const fab = document.getElementById('sz2026-route-fab');
+    if (panel) panel.style.display = 'none';
+    if (fab) fab.style.display = 'block';
+  }
+
+  function showMapBoothActions(picked) {
+    // 不用 Leaflet popup（会被站点地图事件关掉），改用底部固定操作条
+    try {
+      if (actionPopup && win.mapGlobal) win.mapGlobal.closePopup(actionPopup);
+    } catch (_) {}
+    actionPopup = null;
+    showBoothActionBar(picked);
+    try {
+      if (win.__szFocusMarker && win.mapGlobal) {
+        win.mapGlobal.removeLayer(win.__szFocusMarker);
+      }
+      if (win.mapGlobal && win.L) {
+        win.__szFocusMarker = win.L.marker([picked.lat, picked.lng], {
+          icon: makeDivIcon('选', '#0f172a'),
+          zIndexOffset: 900
+        }).addTo(win.mapGlobal);
+      }
+    } catch (_) {}
+  }
+
+  function setAsStart(picked) {
+    const p = resolvePicked(picked);
+    if (!p) return toast('找不到该展台');
+    fromBooth = p;
+    hideHereDialog();
+    // 只更新起点标记；若已有终点则重算路径
+    if (toBooth && toBooth.boothId !== p.boothId) {
+      tryPlanRoute();
+    } else {
+      clearRouteGraphics();
+      fromMarker = win.L.marker([p.lat, p.lng], { icon: makeDivIcon('起', '#2563eb'), zIndexOffset: 1000 }).addTo(win.mapGlobal);
+      updatePanelStatus('已设起点。请搜索目标展台，在地图上点「设为终点」。');
+      toast('起点：' + describeBooth(p));
+    }
+    closeActionPopup();
+  }
+
+  function defaultHereBooth(dest) {
+    // 优先：上一次搜索（且不是当前终点）→ 已设起点 → 本次搜索前的定位
+    const candidates = [prevSearchedBooth, fromBooth, lastSearchedBooth, focusedBooth];
+    for (const c of candidates) {
+      if (!c) continue;
+      if (dest && Number(c.boothId) === Number(dest.boothId)) continue;
+      const resolved = resolvePicked(c);
+      if (resolved) return resolved;
+    }
+    return null;
+  }
+
+  function beginSetAsEnd(picked) {
+    const dest = resolvePicked(picked);
+    if (!dest) return toast('找不到该展台');
+    toBooth = dest;
+    closeActionPopup();
+    focusBooth(dest);
+    const def = defaultHereBooth(dest);
+    showHereDialog(dest, def);
+    updatePanelStatus('已选终点，请确认你的当前位置');
+  }
+
+  function tryPlanRoute() {
+    if (!fromBooth || !toBooth) return;
+    if (fromBooth.boothId === toBooth.boothId) {
+      updatePanelStatus('起点和终点不能相同');
+      toast('起点和终点不能相同');
+      return;
+    }
+    try {
+      const { stats } = routeBetween(fromBooth.boothId, toBooth.boothId);
+      const msg = `路径约 ${stats.dist.toFixed(0)} 图单位 · ${stats.hint}`;
+      updatePanelStatus(msg);
+      toast(`${describeBooth(fromBooth)} → ${describeBooth(toBooth)}`);
+    } catch (e) {
+      updatePanelStatus(e.message || String(e));
+      toast('规划失败：' + (e.message || e));
+    }
+  }
+
+  function hideHereDialog() {
+    const el = document.getElementById('sz2026-here-dialog');
+    if (el) el.style.display = 'none';
+  }
+
+  function showHereDialog(dest, defaultHere) {
+    injectStyles();
+    let dlg = document.getElementById('sz2026-here-dialog');
+    if (!dlg) {
+      dlg = document.createElement('div');
+      dlg.id = 'sz2026-here-dialog';
+      dlg.innerHTML = `
+        <div class="mask"></div>
+        <div class="box">
+          <div class="title">确认你的当前位置</div>
+          <div class="dest" id="sz2026-here-dest"></div>
+          <label class="lbl">我现在在（可改成旁边展位号/公司名）</label>
+          <input id="sz2026-here-q" type="search" placeholder="展位号或公司名" autocomplete="off" />
+          <div id="sz2026-here-default" class="default"></div>
+          <div id="sz2026-here-results" class="here-results"></div>
+          <div class="row">
+            <button type="button" id="sz2026-here-cancel">取消</button>
+            <button type="button" id="sz2026-here-ok" class="primary">用此位置规划路线</button>
+          </div>
+        </div>
+      `;
+      document.documentElement.appendChild(dlg);
+
+      dlg.querySelector('.mask').addEventListener('click', hideHereDialog);
+      dlg.querySelector('#sz2026-here-cancel').addEventListener('click', hideHereDialog);
+
+      let herePending = null;
+      let debounceT = null;
+      const q = dlg.querySelector('#sz2026-here-q');
+      const results = dlg.querySelector('#sz2026-here-results');
+      const defBox = dlg.querySelector('#sz2026-here-default');
+
+      const setHerePending = (item) => {
+        herePending = item;
+        q.value = item ? `${item.name || ''} (${item.label || item.boothId})` : '';
+        results.style.display = 'none';
+        results.innerHTML = '';
+        defBox.textContent = item ? `已选：${describeBooth(item)}` : '请选择你旁边的展台';
+      };
+      dlg._setHerePending = setHerePending;
+      dlg._getHerePending = () => herePending;
+
+      const renderHereResults = (items) => {
+        if (!items.length) {
+          results.style.display = 'none';
+          results.innerHTML = '';
+          return;
+        }
+        results.style.display = 'block';
+        results.innerHTML = items.map((it) => `
+          <button type="button" data-id="${it.boothId}">
+            <div>${escapeHtml(it.name || '(未命名)')}</div>
+            <div class="meta">展位 ${escapeHtml(it.label || '-')} · ID ${it.boothId}</div>
+          </button>
+        `).join('');
+        results.querySelectorAll('button').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const id = Number(btn.getAttribute('data-id'));
+            const item = resolvePicked(id);
+            if (item) setHerePending(item);
+          });
+        });
+      };
+
+      q.addEventListener('input', () => {
+        clearTimeout(debounceT);
+        debounceT = setTimeout(() => {
+          if (!catalog.length) buildCatalog();
+          renderHereResults(searchCatalog(q.value, 10));
+        }, 120);
+      });
+
+      q.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const items = searchCatalog(q.value, 1);
+          if (items[0]) setHerePending(resolvePicked(items[0]));
+        }
+      });
+
+      dlg.querySelector('#sz2026-here-ok').addEventListener('click', () => {
+        const here = dlg._getHerePending();
+        if (!here) return toast('请选择你的当前位置');
+        if (!toBooth) return toast('终点丢失，请重新设终点');
+        if (Number(here.boothId) === Number(toBooth.boothId)) {
+          return toast('当前位置不能和终点相同，请换一个旁边的展台');
+        }
+        fromBooth = here;
+        hideHereDialog();
+        tryPlanRoute();
+      });
+    }
+
+    dlg.style.display = 'block';
+    dlg.querySelector('#sz2026-here-dest').textContent = `终点：${describeBooth(dest)}`;
+    dlg._setHerePending(defaultHere || null);
+    const q = dlg.querySelector('#sz2026-here-q');
+    setTimeout(() => q && q.focus(), 50);
+  }
+
+  /** 搜索结果点选：只定位，不清成起终点；清空搜索框；地图旁出按钮 */
+  function locateFromSearch(item) {
+    const picked = resolvePicked(item);
+    if (!picked) {
       toast('地图上找不到该展台（可能不在当前图）');
       return;
     }
-    const picked = { ...item, ...geo };
-
-    if (mode === 'from' || (mode === 'auto' && !fromBooth)) {
-      fromBooth = picked;
-      toBooth = null;
-      clearRoute();
-      focusBooth(geo);
-      updatePanelStatus('已设起点。请再搜索下一个展台作为终点。');
-      toast(`起点：${describeBooth(picked)}`);
-      return;
+    if (lastSearchedBooth && Number(lastSearchedBooth.boothId) !== Number(picked.boothId)) {
+      prevSearchedBooth = lastSearchedBooth;
     }
-
-    if (mode === 'to' || mode === 'auto') {
-      // 连续导航：若已有终点，把旧终点变成新起点
-      if (mode === 'auto' && toBooth) {
-        fromBooth = toBooth;
-      }
-      toBooth = picked;
-      focusBooth(geo);
-      try {
-        const { stats } = routeBetween(fromBooth.boothId, toBooth.boothId);
-        const msg = `路径约 ${stats.dist.toFixed(0)} 图单位 · ${stats.hint}`;
-        updatePanelStatus(msg);
-        toast(`路线：${describeBooth(fromBooth)} → ${describeBooth(toBooth)}`);
-      } catch (e) {
-        updatePanelStatus(e.message || String(e));
-        toast('规划失败：' + (e.message || e));
-      }
-    }
+    lastSearchedBooth = picked;
+    focusedBooth = picked;
+    clearSearchBox();
+    collapseSearchPanel(); // 选完后收回搜索面板
+    focusBooth(picked);
+    // 等地图定位后再出操作条，避免被站点事件冲掉
+    setTimeout(() => showMapBoothActions(picked), 80);
+    updatePanelStatus('已定位。请用底部按钮设起点/终点');
+    toast('已定位：' + describeBooth(picked));
   }
 
   // ========== UI ==========
   function injectStyles() {
-    if (document.getElementById('sz2026-route-style')) return;
+    if (document.getElementById('sz2026-route-style')) {
+      // 热更新：旧版样式已注入时，补上操作条样式
+      if (!document.getElementById('sz2026-action-bar-style')) {
+        const extra = document.createElement('style');
+        extra.id = 'sz2026-action-bar-style';
+        extra.textContent = `
+          #sz2026-booth-action-bar{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:2147483646;display:none;flex-direction:column;gap:10px;width:min(420px,calc(100vw - 24px));padding:12px 14px;border-radius:14px;background:rgba(255,255,255,.98);border:1px solid rgba(15,23,42,.12);box-shadow:0 16px 40px rgba(15,23,42,.22);font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#0f172a}
+          #sz2026-booth-action-bar .ttl{font-weight:800;font-size:14px}
+          #sz2026-booth-action-bar .sub{color:#64748b;font-size:12px;margin-top:2px}
+          #sz2026-booth-action-bar .btns{display:flex;gap:8px}
+          #sz2026-booth-action-bar .btns button{flex:1;border:0;border-radius:10px;padding:11px 8px;cursor:pointer;font:700 13px/1.2 sans-serif}
+          #sz2026-booth-action-bar #sz2026-bar-from{background:#dbeafe;color:#1d4ed8}
+          #sz2026-booth-action-bar #sz2026-bar-to{background:#e11d48;color:#fff}
+          #sz2026-booth-action-bar #sz2026-bar-search,#sz2026-booth-action-bar .ghost{background:#f1f5f9;color:#334155;flex:.7;font-weight:600}
+        `;
+        document.documentElement.appendChild(extra);
+      }
+      return;
+    }
     const style = document.createElement('style');
     style.id = 'sz2026-route-style';
     style.textContent = `
@@ -708,6 +1013,7 @@
         margin-top:8px; max-height:220px; overflow:auto; border:1px solid #e2e8f0; border-radius:8px;
         display:none;
       }
+      #sz2026-route-results.is-open { display:block; }
       #sz2026-route-results button {
         display:block; width:100%; text-align:left; border:0; border-bottom:1px solid #f1f5f9;
         background:#fff; padding:8px 10px; cursor:pointer; font:inherit; color:inherit;
@@ -722,14 +1028,89 @@
         flex:1; min-width:90px; border:1px solid #cbd5e1; background:#fff; border-radius:8px;
         padding:7px 8px; cursor:pointer; font:inherit;
       }
-      #sz2026-route-actions button.primary { background:#2563eb; border-color:#2563eb; color:#fff; }
       #sz2026-route-actions button.danger { background:#fff1f2; border-color:#fecdd3; color:#9f1239; }
       #sz2026-route-fab {
         position:fixed; top:72px; left:12px; z-index:2147483644; display:none;
         border:0; border-radius:999px; padding:10px 14px; background:#0f172a; color:#fff;
         box-shadow:0 8px 20px rgba(0,0,0,.25); cursor:pointer; font:600 13px/1 sans-serif;
       }
+      #sz2026-booth-action-bar {
+        position: fixed;
+        left: 50%;
+        bottom: 28px;
+        transform: translateX(-50%);
+        z-index: 2147483646;
+        display: none;
+        flex-direction: column;
+        gap: 10px;
+        width: min(420px, calc(100vw - 24px));
+        padding: 12px 14px;
+        border-radius: 14px;
+        background: rgba(255,255,255,.98);
+        border: 1px solid rgba(15,23,42,.12);
+        box-shadow: 0 16px 40px rgba(15,23,42,.22);
+        font: 13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+        color: #0f172a;
+      }
+      #sz2026-booth-action-bar .ttl { font-weight: 800; font-size: 14px; }
+      #sz2026-booth-action-bar .sub { color: #64748b; font-size: 12px; margin-top: 2px; }
+      #sz2026-booth-action-bar .btns { display: flex; gap: 8px; }
+      #sz2026-booth-action-bar .btns button {
+        flex: 1; border: 0; border-radius: 10px; padding: 11px 8px; cursor: pointer;
+        font: 700 13px/1.2 sans-serif;
+      }
+      #sz2026-booth-action-bar #sz2026-bar-from { background: #dbeafe; color: #1d4ed8; }
+      #sz2026-booth-action-bar #sz2026-bar-to { background: #e11d48; color: #fff; }
+      #sz2026-booth-action-bar #sz2026-bar-search,
+      #sz2026-booth-action-bar .ghost { background: #f1f5f9; color: #334155; flex: 0.7; font-weight: 600; }
       .sz2026-route-marker { background:transparent !important; border:0 !important; }
+      .sz2026-action-popup .leaflet-popup-content { margin:10px 12px; }
+      .sz2026-booth-actions .ttl { font-weight:700; font-size:13px; }
+      .sz2026-booth-actions .sub { color:#64748b; font-size:12px; margin:2px 0 8px; }
+      .sz2026-booth-actions .btns { display:flex; gap:6px; }
+      .sz2026-booth-actions button {
+        flex:1; border:0; border-radius:8px; padding:8px 6px; cursor:pointer; font:600 12px/1.2 sans-serif;
+      }
+      .sz2026-booth-actions .act-from { background:#dbeafe; color:#1d4ed8; }
+      .sz2026-booth-actions .act-to { background:#e11d48; color:#fff; }
+
+      #sz2026-here-dialog {
+        display:none; position:fixed; inset:0; z-index:2147483647;
+      }
+      #sz2026-here-dialog .mask {
+        position:absolute; inset:0; background:rgba(15,23,42,.45);
+      }
+      #sz2026-here-dialog .box {
+        position:relative; margin:12vh auto 0; width:min(400px, calc(100vw - 24px));
+        background:#fff; border-radius:14px; padding:16px;
+        box-shadow:0 20px 50px rgba(0,0,0,.28);
+        font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:#0f172a;
+      }
+      #sz2026-here-dialog .title { font-size:16px; font-weight:800; margin-bottom:6px; }
+      #sz2026-here-dialog .dest { color:#9f1239; margin-bottom:12px; font-weight:600; }
+      #sz2026-here-dialog .lbl { display:block; margin-bottom:6px; color:#475569; }
+      #sz2026-here-dialog input[type="search"] {
+        width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid #cbd5e1;
+        border-radius:8px; outline:none; font:inherit;
+      }
+      #sz2026-here-dialog input[type="search"]:focus { border-color:#2563eb; box-shadow:0 0 0 3px rgba(37,99,235,.15); }
+      #sz2026-here-dialog .default { margin-top:8px; color:#334155; font-size:12px; }
+      #sz2026-here-dialog .here-results {
+        display:none; margin-top:8px; max-height:180px; overflow:auto;
+        border:1px solid #e2e8f0; border-radius:8px;
+      }
+      #sz2026-here-dialog .here-results button {
+        display:block; width:100%; text-align:left; border:0; border-bottom:1px solid #f1f5f9;
+        background:#fff; padding:8px 10px; cursor:pointer; font:inherit;
+      }
+      #sz2026-here-dialog .here-results button:hover { background:#eff6ff; }
+      #sz2026-here-dialog .here-results .meta { color:#64748b; font-size:12px; }
+      #sz2026-here-dialog .row { display:flex; gap:8px; margin-top:14px; }
+      #sz2026-here-dialog .row button {
+        flex:1; border:1px solid #cbd5e1; background:#fff; border-radius:8px;
+        padding:10px 8px; cursor:pointer; font:inherit;
+      }
+      #sz2026-here-dialog .row button.primary { background:#2563eb; border-color:#2563eb; color:#fff; font-weight:700; }
     `;
     document.documentElement.appendChild(style);
   }
@@ -756,17 +1137,17 @@
         <button type="button" id="sz2026-route-minimize" title="最小化">–</button>
       </div>
       <div class="bd">
-        <input id="sz2026-route-q" type="search" placeholder="搜展位号或公司名，例如 5265 / Churu" autocomplete="off" />
+        <input id="sz2026-route-q" type="search" placeholder="搜展位号或公司名，点选后定位到地图" autocomplete="off" />
         <div id="sz2026-route-results"></div>
         <div id="sz2026-route-status"></div>
         <div id="sz2026-route-actions">
-          <button type="button" id="sz2026-route-set-from">设为起点</button>
-          <button type="button" id="sz2026-route-set-to" class="primary">设为终点并规划</button>
           <button type="button" id="sz2026-route-clear" class="danger">清除路径</button>
           <button type="button" id="sz2026-route-annotate">同步标注</button>
         </div>
         <div style="margin-top:8px;color:#64748b;font-size:11px;line-height:1.45">
-          用法：搜索并点选第一个展台作为<strong>起点</strong>，再搜索点选第二个展台，地图会画出红色步行路径。再搜第三个时，会从上一终点继续规划。
+          1）搜索并<strong>点选结果</strong>（输入框会自动清空，地图定位到展台）<br/>
+          2）在地图弹层点<strong>设为终点</strong><br/>
+          3）弹出确认框：默认用「上次搜索的展台」作为你的当前位置，也可改成旁边任意展位号/公司名
         </div>
       </div>
     `;
@@ -774,15 +1155,19 @@
 
     const q = panel.querySelector('#sz2026-route-q');
     const results = panel.querySelector('#sz2026-route-results');
-    let pending = null;
-    let debounceT = null;
+
+    const hideResults = () => {
+      results.classList.remove('is-open');
+      results.style.display = 'none';
+      results.innerHTML = '';
+    };
 
     const renderResults = (items) => {
       if (!items.length) {
-        results.style.display = 'none';
-        results.innerHTML = '';
+        hideResults();
         return;
       }
+      results.classList.add('is-open');
       results.style.display = 'block';
       results.innerHTML = items.map((it) => `
         <button type="button" data-id="${it.boothId}">
@@ -791,64 +1176,48 @@
         </button>
       `).join('');
       results.querySelectorAll('button').forEach((btn) => {
-        btn.addEventListener('click', () => {
+        // mousedown 更早触发，避免 input 抢焦点导致下拉收不回去
+        btn.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
           const id = Number(btn.getAttribute('data-id'));
           const item = catalog.find((x) => x.boothId === id);
           if (!item) return;
-          pending = item;
-          results.style.display = 'none';
-          q.value = `${item.name} (${item.label})`;
-          selectBooth(item, 'auto');
+          locateFromSearch(item);
         });
       });
     };
 
     q.addEventListener('input', () => {
-      clearTimeout(debounceT);
-      debounceT = setTimeout(() => {
+      if (searchDebounceT) clearTimeout(searchDebounceT);
+      searchDebounceT = setTimeout(() => {
+        searchDebounceT = null;
         if (!catalog.length) buildCatalog();
-        renderResults(searchCatalog(q.value, 12));
+        const val = (q.value || '').trim();
+        if (!val) {
+          hideResults();
+          return;
+        }
+        renderResults(searchCatalog(val, 12));
       }, 120);
     });
 
     q.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        hideResults();
+        q.blur();
+        return;
+      }
       if (e.key === 'Enter') {
         e.preventDefault();
         if (!catalog.length) buildCatalog();
         const items = searchCatalog(q.value, 1);
-        if (items[0]) {
-          pending = items[0];
-          results.style.display = 'none';
-          selectBooth(items[0], 'auto');
-        }
+        if (items[0]) locateFromSearch(items[0]);
       }
-    });
-
-    panel.querySelector('#sz2026-route-set-from').addEventListener('click', () => {
-      if (!pending && q.value) {
-        const items = searchCatalog(q.value, 1);
-        pending = items[0] || null;
-      }
-      if (!pending) return toast('请先搜索并选择一个展台');
-      selectBooth(pending, 'from');
-    });
-
-    panel.querySelector('#sz2026-route-set-to').addEventListener('click', () => {
-      if (!pending && q.value) {
-        const items = searchCatalog(q.value, 1);
-        pending = items[0] || null;
-      }
-      if (!fromBooth) return toast('请先设置起点');
-      if (!pending) return toast('请先搜索并选择终点展台');
-      selectBooth(pending, 'to');
     });
 
     panel.querySelector('#sz2026-route-clear').addEventListener('click', () => {
-      clearRoute();
-      fromBooth = null;
-      toBooth = null;
-      pending = null;
-      updatePanelStatus();
+      clearRouteAll();
       toast('已清除路径与起终点');
     });
 
@@ -868,12 +1237,11 @@
   async function boot() {
     createPanel();
     await waitFor(() => win.mapGlobal && win.eventMap && win.L, READY_TIMEOUT_MS);
-    // 等展商列表渲染
     await waitFor(() => document.querySelectorAll('.listTableBody tr[data-boothid]').length > 50, READY_TIMEOUT_MS);
     buildCatalog();
     try { ensureGrid(); } catch (e) { console.warn('grid later', e); }
     updatePanelStatus();
-    toast('路径规划面板已就绪：左上角搜索展台', 3500);
+    toast('搜索定位展台 → 地图上设终点 → 确认当前位置', 4000);
 
     if (AUTO_ANNOTATE) {
       runAnnotate().catch((e) => console.warn('[SZ2026] annotate', e));
@@ -883,25 +1251,20 @@
   win.SZ2026Annotate = {
     run: runAnnotate,
     ids: IDS,
-    version: '2.0.0'
+    version: '2.1.0'
   };
 
   win.SZ2026Route = {
     search: (q) => searchCatalog(q, 20),
-    select: (boothId, mode) => {
+    locate: (boothId) => {
       const item = catalog.find((x) => x.boothId === Number(boothId));
       if (!item) throw new Error('not in catalog');
-      selectBooth(item, mode || 'auto');
+      locateFromSearch(item);
     },
     route: routeBetween,
-    clear: () => {
-      clearRoute();
-      fromBooth = null;
-      toBooth = null;
-      updatePanelStatus();
-    },
+    clear: clearRouteAll,
     rebuildGrid: () => { gridCache = null; return buildGrid(); },
-    version: '2.0.0'
+    version: '2.1.0'
   };
 
   boot().catch((e) => {
