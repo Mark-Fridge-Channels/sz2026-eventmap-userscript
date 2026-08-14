@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         SUPERZOO 2026 EventMap 标注 + 展台路径规划
 // @namespace    local.sz2026.eventmap
-// @version      2.1.0
-// @description  批量标注 My Exhibitors；搜索定位展台，在地图上设起/终点并规划路径
+// @version      2.2.1
+// @description  增量同步 My Exhibitors（低并发重试）；搜索定位展台并规划路径
 // @author       markbai
 // @match        https://s23.a2zinc.net/clients/WPA/SZ2026/Public/EventMap.aspx*
 // @match        https://*.a2zinc.net/clients/WPA/SZ2026/Public/EventMap.aspx*
@@ -14,10 +14,10 @@
 /**
  * 功能
  * ----
- * 1) 自动批量同步 My Exhibitors（Tracker API，勿只改 cookie）
- * 2) 搜索框只负责定位展台（选完会清空输入框）
- * 3) 在地图展台旁弹层点「设为起点 / 设为终点」
- * 4) 起终点都齐后自动 A* 画通道路径
+ * 1) 增量同步 My Exhibitors：对照服务端只 add/remove 差额（不全量清空重导）
+ * 2) 搜索框只负责定位展台（选完会清空并收起面板）
+ * 3) 底部操作条「设为起点 / 设为终点」
+ * 4) 设终点后确认当前位置（默认上次搜索展台），再 A* 画路径
  *
  * 控制台：
  *   SZ2026Annotate.run()
@@ -31,24 +31,26 @@
 
   // ========== 配置 ==========
   const IDS = [
-    189419, 192162, 189593, 189244, 189935, 190349, 191238, 189312, 192274, 189252,
-    189898, 191284, 189283, 189299, 189339, 189654, 189277, 189727, 189665, 189445,
-    190278, 192280, 189279, 190379, 189282, 189852, 189920, 189315, 192232, 191862,
-    189262, 191242, 189265, 190214, 189379, 189725, 189592, 192065, 189359, 192311,
-    191939, 192138, 189368, 190184, 190279, 189321, 189294, 190238, 189933, 189238,
-    191630, 189249, 189909, 189342, 189242, 190260, 189306, 189286, 189790, 189309,
-    189411, 189394, 192132, 190227, 191573, 189928, 189745, 189381, 189273, 191797,
-    191669, 189232, 189951, 189328, 191593, 189911, 189865, 192082, 191339, 191872,
-    189843, 191026, 189825, 191705, 190250, 192109, 190449, 190265, 190550, 189329,
-    189827, 189389, 189248, 189336, 191799, 191676, 191522, 189338, 191926, 189632,
-    189926, 191774, 189612, 189653, 191564, 192312, 189826, 190425, 191859, 190575,
-    189831, 190111, 189365, 190580, 190619, 190574, 191971, 192228, 189744, 190595,
-    191743, 192382, 192001, 191514, 192140, 191542, 192291, 192297
+    189419, 192162, 189593, 189244, 190349, 191238, 189312, 192274, 189252, 189898,
+    191284, 189283, 189299, 189339, 189654, 189277, 189727, 189665, 189445, 190278,
+    189279, 190379, 189282, 189852, 189920, 189315, 192232, 191862, 189262, 191242,
+    189265, 190214, 189379, 189592, 192065, 189359, 192311, 191939, 192138, 189368,
+    190184, 190279, 189321, 189294, 190238, 189933, 189238, 191630, 189249, 189909,
+    189342, 189242, 190260, 189306, 189286, 189790, 189309, 189411, 189394, 192132,
+    190227, 191573, 189928, 189745, 189381, 189273, 191797, 191669, 189232, 189951,
+    189328, 191593, 189911, 189865, 192082, 191339, 191872, 189843, 191026, 189825,
+    191705, 190250, 192109, 190449, 190265, 189329, 189827, 189389, 189248, 189336,
+    191799, 191676, 191522, 189338, 191926, 189632, 189926, 191774, 189612, 189653,
+    191564, 192312, 189826, 190425, 191859, 192407, 189831, 190111, 189365, 191971,
+    192228, 189744, 190595, 191743, 192382, 192001, 191514, 192140, 191542, 192291
   ];
 
   const STORAGE_KEY = 'sz2026_expoplan_booth_ids';
+  const STORAGE_SYNC_META = 'sz2026_expoplan_sync_meta';
   const AUTO_ANNOTATE = true;
-  const CONCURRENCY = 6;
+  const CONCURRENCY = 2; // JSONP 并发过高会大量 timeout/fail
+  const REQUEST_GAP_MS = 220;
+  const REQUEST_RETRIES = 3;
   const READY_TIMEOUT_MS = 90000;
   const POST_READY_DELAY_MS = 1500;
   const GRID_CELL = 0.55;
@@ -118,30 +120,63 @@
     return win.jQuery || win.$ || window.jQuery || window.$;
   }
 
-  // ========== 标注（原功能） ==========
+  // ========== 标注（增量同步） ==========
   function mapGet(url, data) {
     return new Promise((resolve, reject) => {
       const jq = $jq();
       if (!jq || !jq.ajax) return reject(new Error('jQuery not found'));
       jq.ajax({
-        url, dataType: 'jsonp', data, timeout: 20000,
+        url,
+        dataType: 'jsonp',
+        cache: false,
+        data,
+        timeout: 30000,
         success: (json) => resolve(json),
-        error: (err) => reject(err || new Error('jsonp failed'))
+        error: (xhr, status, err) => {
+          const msg = status || (err && err.message) || 'jsonp failed';
+          const e = new Error(msg);
+          e.xhr = xhr;
+          e.status = status;
+          reject(e);
+        }
       });
     });
   }
 
+  async function withRetry(fn, label, retries) {
+    let lastErr;
+    const n = retries == null ? REQUEST_RETRIES : retries;
+    for (let i = 0; i < n; i++) {
+      try {
+        if (i > 0) await sleep(REQUEST_GAP_MS * (i + 1));
+        return await fn();
+      } catch (e) {
+        lastErr = e;
+        console.warn(`[SZ2026] retry ${i + 1}/${n}`, label, e && e.status ? e.status : e);
+      }
+    }
+    throw lastErr;
+  }
+
   async function runPool(items, limit, worker) {
     let i = 0, ok = 0, fail = 0;
+    const failed = [];
     const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
       while (i < items.length) {
         const item = items[i++];
-        try { await worker(item); ok++; }
-        catch (e) { fail++; console.warn('[SZ2026] fail', item, e); }
+        try {
+          await worker(item);
+          ok++;
+        } catch (e) {
+          fail++;
+          failed.push(item);
+          console.warn('[SZ2026] fail', item, e && e.status ? e.status : e);
+        }
+        await sleep(REQUEST_GAP_MS);
       }
     });
     await Promise.all(runners);
-    return { ok, fail };
+    return { ok, fail, failed };
   }
 
   function getExpoPlanFromServer() {
@@ -160,14 +195,55 @@
   }
 
   async function addBoothToTracker(boothId) {
-    await mapGet(win.strRootTrackerUrl + '/AddToExpoPlan', {
-      ApplicationID: JSON.stringify(win.strRootApplicationID),
-      ApplicationName: JSON.stringify(win.strRootApplicationName),
-      CompanyID: JSON.stringify(0),
-      EventID: JSON.stringify(win.intRootEventID),
-      BoothID: JSON.stringify(boothId),
-      Referrer: JSON.stringify('')
-    });
+    await withRetry(
+      () => mapGet(win.strRootTrackerUrl + '/AddToExpoPlan', {
+        ApplicationID: JSON.stringify(win.strRootApplicationID),
+        ApplicationName: JSON.stringify(win.strRootApplicationName),
+        CompanyID: JSON.stringify(0),
+        EventID: JSON.stringify(win.intRootEventID),
+        BoothID: JSON.stringify(boothId),
+        Referrer: JSON.stringify('')
+      }),
+      'add:' + boothId
+    );
+  }
+
+  async function removeBoothFromTracker(boothId) {
+    await withRetry(
+      () => mapGet(win.strRootTrackerUrl + '/RemoveFromExpoPlan', {
+        ApplicationID: JSON.stringify(win.strRootApplicationID),
+        ApplicationName: JSON.stringify(win.strRootApplicationName),
+        CompanyID: JSON.stringify(0),
+        EventID: JSON.stringify(win.intRootEventID),
+        BoothID: JSON.stringify(boothId),
+        Referrer: JSON.stringify('')
+      }),
+      'remove:' + boothId
+    );
+  }
+
+  function idsFingerprint(ids) {
+    return uniqIds(ids).slice().sort((a, b) => a - b).join(',');
+  }
+
+  function parseIdCsv(csv) {
+    return String(csv || '')
+      .split(',')
+      .map((s) => Number(String(s).trim()))
+      .filter((n) => n > 0);
+  }
+
+  /**
+   * 增量同步：desired=IDS，current=服务端；只处理差额。
+   * JSONP 限流时靠低并发 + 间隔 + 重试 + 二次对齐。
+   */
+  function diffExpoPlan(desiredIds, currentIds) {
+    const desired = new Set(uniqIds(desiredIds));
+    const current = new Set(uniqIds(currentIds));
+    const toAdd = [...desired].filter((id) => !current.has(id));
+    const toRemove = [...current].filter((id) => !desired.has(id));
+    const keep = [...desired].filter((id) => current.has(id));
+    return { desired, current, toAdd, toRemove, keep };
   }
 
   function highlightOnMap(ids) {
@@ -190,36 +266,98 @@
     try { win.dispatchEvent(new Event('focus')); } catch (_) {}
   }
 
+  function saveSyncMeta(meta) {
+    try { win.localStorage.setItem(STORAGE_SYNC_META, JSON.stringify(meta)); } catch (_) {}
+  }
+
+  async function applyDiff(toAdd, toRemove) {
+    let removedOk = 0, addedOk = 0, fail = 0;
+    const failedRemove = [];
+    const failedAdd = [];
+    if (toRemove.length) {
+      const r = await runPool(toRemove, CONCURRENCY, (id) => removeBoothFromTracker(id));
+      removedOk = r.ok;
+      fail += r.fail;
+      failedRemove.push(...r.failed);
+    }
+    if (toAdd.length) {
+      const a = await runPool(toAdd, CONCURRENCY, (id) => addBoothToTracker(id));
+      addedOk = a.ok;
+      fail += a.fail;
+      failedAdd.push(...a.failed);
+    }
+    return { removedOk, addedOk, fail, failedRemove, failedAdd };
+  }
+
   async function runAnnotate(customIds) {
     if (annotateRunning) return;
     annotateRunning = true;
     try {
-      const ids = uniqIds(customIds && customIds.length ? customIds : IDS);
-      try { win.localStorage.setItem(STORAGE_KEY, JSON.stringify(ids)); } catch (_) {}
-      toast(`标注准备：${ids.length} 个展位`);
+      const desiredIds = uniqIds(customIds && customIds.length ? customIds : IDS);
+      const desiredFp = idsFingerprint(desiredIds);
+      try { win.localStorage.setItem(STORAGE_KEY, JSON.stringify(desiredIds)); } catch (_) {}
+
       await waitFor(
         () => win.eventMap && win.a2zAnalytics && win.strRootTrackerUrl && win.strRootApplicationID && $jq(),
         READY_TIMEOUT_MS
       );
       await sleep(POST_READY_DELAY_MS);
-      highlightOnMap(ids);
 
-      let existing = [];
-      try {
-        existing = (await getExpoPlanFromServer()).split(',').map(Number).filter((n) => n > 0);
-      } catch (e) { console.warn(e); }
-      const have = new Set(existing);
-      const missing = ids.filter((id) => !have.has(id));
-      if (missing.length) {
-        toast(`写入 Tracker：${missing.length}`);
-        await runPool(missing, CONCURRENCY, (id) => addBoothToTracker(id));
+      let currentIds = parseIdCsv(await getExpoPlanFromServer());
+      let { toAdd, toRemove, keep } = diffExpoPlan(desiredIds, currentIds);
+      log(`sync desired=${desiredIds.length} current=${currentIds.length} keep=${keep.length} add=${toAdd.length} remove=${toRemove.length}`);
+
+      if (!toAdd.length && !toRemove.length) {
+        rebuildCookieFromServerList(currentIds.join(','));
+        triggerOfficialMyExhibitorsRefresh();
+        saveSyncMeta({ desiredFp, at: Date.now(), keep: keep.length, added: 0, removed: 0, skipped: true });
+        toast(`标注已是最新（${keep.length}），跳过同步`);
+        return currentIds.join(',');
       }
-      const finalCsv = await getExpoPlanFromServer();
+
+      toast(`增量同步：+${toAdd.length} / -${toRemove.length}（保留 ${keep.length}）`);
+      let stats = await applyDiff(toAdd, toRemove);
+
+      // 二次对齐：再读服务端，只补仍有差额的（消化 timeout）
+      await sleep(500);
+      currentIds = parseIdCsv(await getExpoPlanFromServer());
+      ({ toAdd, toRemove, keep } = diffExpoPlan(desiredIds, currentIds));
+      if (toAdd.length || toRemove.length) {
+        log(`sync pass2 add=${toAdd.length} remove=${toRemove.length}`);
+        toast(`二次对齐：+${toAdd.length} / -${toRemove.length}`);
+        const s2 = await applyDiff(toAdd, toRemove);
+        stats.addedOk += s2.addedOk;
+        stats.removedOk += s2.removedOk;
+        stats.fail += s2.fail;
+        await sleep(400);
+        currentIds = parseIdCsv(await getExpoPlanFromServer());
+        ({ toAdd, toRemove, keep } = diffExpoPlan(desiredIds, currentIds));
+      }
+
+      const finalCsv = currentIds.join(',');
       rebuildCookieFromServerList(finalCsv);
-      const finalIds = finalCsv.split(',').map(Number).filter((n) => n > 0);
-      highlightOnMap(finalIds.length ? finalIds : ids);
       triggerOfficialMyExhibitorsRefresh();
-      toast(`标注完成：服务端 ${finalIds.length} 个`);
+      if (stats.addedOk) highlightOnMap(desiredIds.filter((id) => !keep.includes(id)).slice(0, 30));
+
+      saveSyncMeta({
+        desiredFp,
+        at: Date.now(),
+        keep: keep.length,
+        added: stats.addedOk,
+        removed: stats.removedOk,
+        fail: stats.fail,
+        remainAdd: toAdd,
+        remainRemove: toRemove,
+        skipped: false
+      });
+
+      if (toAdd.length || toRemove.length) {
+        log('sync still remaining', { toAdd, toRemove });
+        toast(`同步未完全对齐：服务端 ${currentIds.length}/${desiredIds.length}，剩 +${toAdd.length}/-${toRemove.length}，可再点「增量同步标注」`);
+      } else {
+        toast(`同步完成：${keep.length} 已对齐（+${stats.addedOk} / -${stats.removedOk}）`);
+      }
+      log('sync final count', currentIds.length);
       return finalCsv;
     } finally {
       annotateRunning = false;
@@ -1142,7 +1280,7 @@
         <div id="sz2026-route-status"></div>
         <div id="sz2026-route-actions">
           <button type="button" id="sz2026-route-clear" class="danger">清除路径</button>
-          <button type="button" id="sz2026-route-annotate">同步标注</button>
+          <button type="button" id="sz2026-route-annotate">增量同步标注</button>
         </div>
         <div style="margin-top:8px;color:#64748b;font-size:11px;line-height:1.45">
           1）搜索并<strong>点选结果</strong>（输入框会自动清空，地图定位到展台）<br/>
@@ -1251,7 +1389,7 @@
   win.SZ2026Annotate = {
     run: runAnnotate,
     ids: IDS,
-    version: '2.1.0'
+    version: '2.2.1'
   };
 
   win.SZ2026Route = {
@@ -1264,7 +1402,7 @@
     route: routeBetween,
     clear: clearRouteAll,
     rebuildGrid: () => { gridCache = null; return buildGrid(); },
-    version: '2.1.0'
+    version: '2.2.1'
   };
 
   boot().catch((e) => {
